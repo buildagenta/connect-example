@@ -5,11 +5,12 @@
 /**
  * The page the Connect button opens.
  *
- * It reads `?token=`, makes sure the visitor is signed in to your product, asks
- * your server who the token names, and only then offers to post the token back to
- * your own `/connect`. Everything it renders is one of five states, because those
- * are the only five things that can happen and each one needs a person to be
- * told something different.
+ * By the time it loads, `moveTokenToCookie` has taken the token out of the URL
+ * into a cookie only your server reads. The page makes sure the visitor is signed
+ * in to your product, asks your server who the token names, and only then offers
+ * to redeem it at your own `/connect`. Everything it renders is one of five
+ * states, because those are the only five things that can happen and each one
+ * needs a person to be told something different.
  *
  * Unstyled by design: drop it into your own layout and give it your own
  * components. What matters is the states and the order they happen in.
@@ -103,8 +104,6 @@ export function identityLabel(description: LinkDescription): string {
 }
 
 export interface ConnectPageProps {
-    /** The `?token=` query parameter, however your router hands it over. */
-    token: string;
     /**
      * The `?platform=` query parameter Agenta sends alongside the token. Only names
      * the app in messages shown before the preview has answered: anyone can edit a
@@ -123,7 +122,6 @@ export interface ConnectPageProps {
 
 /** Links the signed-in visitor's account to the chat identity that sent them here. */
 export function ConnectPage({
-    token,
     platform,
     loading,
     isAuthenticated,
@@ -135,46 +133,39 @@ export function ConnectPage({
     const [description, setDescription] = useState<LinkDescription>();
     const signInStarted = useRef(false);
 
-    // A link carries a token, so the page must not be indexed and must not leak
-    // it to whatever the visitor clicks next.
+    // Every visitor sees a different link's page, which has no business in a
+    // search index.
     useEffect(() => {
         const robots = document.createElement("meta");
         robots.name = "robots";
         robots.content = "noindex,nofollow";
-        const referrer = document.createElement("meta");
-        referrer.name = "referrer";
-        referrer.content = "no-referrer";
-        document.head.append(robots, referrer);
-        return () => {
-            robots.remove();
-            referrer.remove();
-        };
+        document.head.append(robots);
+        return () => robots.remove();
     }, []);
 
     // Sign-in happens on arrival rather than behind the button: the visitor came
     // here to connect, and being asked to click twice explains nothing.
     useEffect(() => {
-        if (status !== "ready" || !token || loading || isAuthenticated) return;
+        if (status !== "ready" || loading || isAuthenticated) return;
         if (signInStarted.current) return;
         signInStarted.current = true;
-        // Back to this same link, `platform` included, so the messages that come
-        // before the preview still name the app.
-        const returnTo = new URLSearchParams({ token });
-        if (platform) returnTo.set("platform", platform);
-        signIn(`/connect?${returnTo.toString()}`).catch(() => setStatus("failed"));
-    }, [isAuthenticated, loading, platform, signIn, status, token]);
+        // Back to this same page, `platform` included, so the messages that come
+        // before the preview still name the app. The token waits in its cookie.
+        const returnTo = platform ? `/connect?${new URLSearchParams({ platform })}` : "/connect";
+        signIn(returnTo).catch(() => setStatus("failed"));
+    }, [isAuthenticated, loading, platform, signIn, status]);
 
     // The button is not offered until this answers, so nobody clicks Connect
     // without having been told what they are connecting.
     useEffect(() => {
-        if (!token || !isAuthenticated) return;
+        if (!isAuthenticated) return;
         let live = true;
         void (async () => {
             try {
                 const response = await fetch("/connect/preview", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ token }),
+                    body: "{}",
                 });
                 if (!live) return;
                 if (response.ok) setDescription((await response.json()) as LinkDescription);
@@ -189,20 +180,18 @@ export function ConnectPage({
         return () => {
             live = false;
         };
-    }, [isAuthenticated, token]);
+    }, [isAuthenticated]);
 
     const connect = async (): Promise<void> => {
         if (submitting) return;
         setSubmitting(true);
         try {
-            // A JSON body, not a form post. A cross-site form can only send
-            // urlencoded, multipart, or plain text, so a server that requires
-            // JSON cannot be driven by one — which is what stops another site
-            // redeeming a link as whoever is signed in here.
+            // JSON, though the token is in its cookie: a form cannot send it, which
+            // is what stops another page redeeming the link as whoever is signed in.
             const response = await fetch("/connect", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ token }),
+                body: "{}",
             });
             if (response.ok) setStatus("connected");
             else if (response.status === 400) setStatus("invalid");
@@ -222,17 +211,6 @@ export function ConnectPage({
             <main>
                 <h1>{content.title}</h1>
                 <p>{content.detail}</p>
-            </main>
-        );
-    }
-
-    // No token at all is the same thing to a person as an expired one: the link
-    // they clicked does not work any more.
-    if (!token) {
-        return (
-            <main>
-                <h1>This link has expired</h1>
-                <p>Return to {app} and ask the agent for a new link</p>
             </main>
         );
     }

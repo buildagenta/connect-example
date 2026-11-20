@@ -4,8 +4,10 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+    CONNECT_TOKEN_COOKIE,
     handleConnectRequest,
     handlePreviewRequest,
+    moveTokenToCookie,
     previewLinkToken,
     redeemLinkToken,
 } from "../src/connect.js";
@@ -29,15 +31,21 @@ const DESCRIPTION = {
     expiresAt: "2026-01-01T00:10:00.000Z",
 };
 
-const post = (body: unknown, contentType = "application/json"): Request =>
+/** A post from the page, with the token `moveTokenToCookie` kept, if any. */
+const post = (token: string | undefined, contentType = "application/json"): Request =>
     new Request("https://example.com/connect", {
         method: "POST",
-        headers: { "Content-Type": contentType },
-        body: typeof body === "string" ? body : JSON.stringify(body),
+        headers: {
+            "Content-Type": contentType,
+            ...(token === undefined
+                ? {}
+                : { Cookie: `session=abc; ${CONNECT_TOKEN_COOKIE}=${token}` }),
+        },
+        body: "{}",
     });
 
-// All a cross-site form can send. `text/plain` carries JSON as well as any,
-// which is how a form on another site would redeem its own token here.
+// All a form can send, from a page on another of your subdomains with the
+// visitor's cookies, token included.
 const FORM_TYPES = ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data"];
 
 beforeEach(() => {
@@ -98,19 +106,54 @@ describe("redeemLinkToken", () => {
     });
 });
 
+describe("moveTokenToCookie", () => {
+    test("redirects to the same page without the token, keeping it in a cookie", () => {
+        const response = moveTokenToCookie(
+            new Request("https://example.com/connect?token=abc.def&platform=slack"),
+        );
+
+        expect(response?.status).toBe(303);
+        expect(response?.headers.get("location")).toBe("/connect?platform=slack");
+        expect(response?.headers.get("set-cookie")).toBe(
+            `${CONNECT_TOKEN_COOKIE}=abc.def; Path=/connect; Max-Age=600; HttpOnly; Secure; SameSite=Lax`,
+        );
+    });
+
+    test("serves the page when the URL holds no token", () => {
+        expect(
+            moveTokenToCookie(new Request("https://example.com/connect?platform=slack")),
+        ).toBeNull();
+    });
+
+    test("reads back what it kept", async () => {
+        respondWith(200);
+        const set = moveTokenToCookie(new Request("https://example.com/connect?token=a%2Bb%3Dc"));
+        const kept = set?.headers.get("set-cookie")?.split(";")[0].split("=").slice(1).join("=");
+        let sent: unknown;
+        globalThis.fetch = (async (_url: string, init: RequestInit) => {
+            sent = JSON.parse(init.body as string);
+            return new Response(null, { status: 200 });
+        }) as unknown as typeof fetch;
+
+        await handleConnectRequest(async () => "customer-1")(post(kept));
+
+        expect(sent).toEqual({ linkToken: "a+b=c", customerId: "customer-1" });
+    });
+});
+
 describe("handleConnectRequest", () => {
     const authenticated = async (): Promise<string> => "customer-1";
 
     test("refuses an unauthenticated caller before reaching Agenta", async () => {
         respondWith(200);
         const handler = handleConnectRequest(async () => null);
-        expect((await handler(post({ token: "token" }))).status).toBe(401);
+        expect((await handler(post("token"))).status).toBe(401);
     });
 
     test("refuses a request with no token", async () => {
         respondWith(200);
         const handler = handleConnectRequest(authenticated);
-        expect((await handler(post({}))).status).toBe(400);
+        expect((await handler(post(undefined))).status).toBe(400);
     });
 
     test.each(FORM_TYPES)("refuses a %s post before asking who is signed in", async (type) => {
@@ -125,7 +168,7 @@ describe("handleConnectRequest", () => {
             return "customer-1";
         });
 
-        const response = await handler(post(JSON.stringify({ token: "attacker-token" }), type));
+        const response = await handler(post("token", type));
 
         expect(response.status).toBe(415);
         expect(authenticated).toBe(false);
@@ -135,14 +178,14 @@ describe("handleConnectRequest", () => {
     test("accepts JSON with a charset", async () => {
         respondWith(200);
         const handler = handleConnectRequest(authenticated);
-        const response = await handler(post({ token: "token" }, "application/json; charset=utf-8"));
+        const response = await handler(post("token", "application/json; charset=utf-8"));
         expect(response.status).toBe(200);
     });
 
     test("answers 200 once the link is made", async () => {
         respondWith(200);
         const handler = handleConnectRequest(authenticated);
-        const response = await handler(post({ token: "token" }));
+        const response = await handler(post("token"));
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ connected: true });
     });
@@ -150,7 +193,7 @@ describe("handleConnectRequest", () => {
     test("passes Agenta's refusal through as its own status", async () => {
         respondWith(409);
         const handler = handleConnectRequest(authenticated);
-        expect((await handler(post({ token: "token" }))).status).toBe(409);
+        expect((await handler(post("token"))).status).toBe(409);
     });
 });
 
@@ -237,13 +280,13 @@ describe("handlePreviewRequest", () => {
     test("refuses an unauthenticated caller before reaching Agenta", async () => {
         respondWith(200, DESCRIPTION);
         const handler = handlePreviewRequest(async () => null);
-        expect((await handler(post({ token: "token" }))).status).toBe(401);
+        expect((await handler(post("token"))).status).toBe(401);
     });
 
     test("refuses a request with no token", async () => {
         respondWith(200, DESCRIPTION);
         const handler = handlePreviewRequest(authenticated);
-        expect((await handler(post({}))).status).toBe(400);
+        expect((await handler(post(undefined))).status).toBe(400);
     });
 
     test.each(FORM_TYPES)("refuses a %s post", async (type) => {
@@ -254,7 +297,7 @@ describe("handlePreviewRequest", () => {
         }) as unknown as typeof fetch;
         const handler = handlePreviewRequest(authenticated);
 
-        const response = await handler(post(JSON.stringify({ token: "token" }), type));
+        const response = await handler(post("token", type));
 
         expect(response.status).toBe(415);
         expect(reached).toBe(false);
@@ -263,7 +306,7 @@ describe("handlePreviewRequest", () => {
     test("answers the description, and never the API key that fetched it", async () => {
         respondWith(200, DESCRIPTION);
         const handler = handlePreviewRequest(authenticated);
-        const response = await handler(post({ token: "token" }));
+        const response = await handler(post("token"));
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({
             agentName: "Bookings",
@@ -276,13 +319,13 @@ describe("handlePreviewRequest", () => {
     test("reports a token Agenta will not preview as invalid", async () => {
         respondWith(400);
         const handler = handlePreviewRequest(authenticated);
-        expect((await handler(post({ token: "token" }))).status).toBe(400);
+        expect((await handler(post("token"))).status).toBe(400);
     });
 
     test("reports Agenta refusing your API key as a 502, not an invalid link", async () => {
         respondWith(401);
         const handler = handlePreviewRequest(authenticated);
-        const response = await handler(post({ token: "token" }));
+        const response = await handler(post("token"));
         expect(response.status).toBe(502);
         expect(await response.json()).toEqual({ error: "Agenta could not be reached" });
     });

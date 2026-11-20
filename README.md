@@ -12,23 +12,25 @@ makes it run as each of your customers instead.
    buttons, or reacts to point it at something. Agenta posts a **Connect** button
 2. The button opens your Customer Sign-In URL with a ten-minute, single-use token
    as `?token=`, and the app they came from as `?platform=`
-3. Your page signs the visitor in the way your product already does
-4. Your backend asks `POST /api/v1/customer-links/preview` who the token names,
+3. Your server moves the token into a cookie and redirects to the same page
+   without it
+4. Your page signs the visitor in the way your product already does
+5. Your backend asks `POST /api/v1/customer-links/preview` who the token names,
    and your page shows it next to who they are signed in as. Only then does it
    offer Connect
-5. Your backend `POST`s the token and your own identifier for that user to
+6. Your backend `POST`s the token and your own identifier for that user to
    `POST /api/v1/customer-links`, with your Agenta API key
-6. Agenta stores the link. It is durable — only the token was short-lived — and
+7. Agenta stores the link. It is durable — only the token was short-lived — and
    the user's next message runs as that customer
 
 Agenta never sees the customer's credentials.
 
 ## Files
 
-| File                   | What it is                                                 |
-| ---------------------- | ---------------------------------------------------------- |
-| `src/connect.ts`       | `POST /connect` and its preview proxy                      |
-| `src/connect-page.tsx` | The page the Connect button opens. Five states, no styling |
+| File                   | What it is                                                                               |
+| ---------------------- | ---------------------------------------------------------------------------------------- |
+| `src/connect.ts`       | `POST /connect`, its preview proxy, and the redirect that keeps the token out of the URL |
+| `src/connect-page.tsx` | The page the Connect button opens. Five states, no styling                               |
 
 ## Environment
 
@@ -66,10 +68,16 @@ Only redeeming says a link was used. The preview reads the token, not whether
 it has been redeemed, so a spent link still names its account until it
 expires.
 
-## Two things to keep
+## Three things to keep
 
-Both are in the example. They are easy to drop when you rewrite the page in your
-own components, and each one is load-bearing.
+All three are in the example. They are easy to drop when you rewrite the page in
+your own components, and each one is load-bearing.
+
+**Take the token out of the URL.** A page with the token in its URL hands it to
+everything that records URLs: browser history, your analytics and session
+replay, and anyone watching a screen share. `moveTokenToCookie` answers the link
+with a redirect to the same page without it, keeping the token in an `HttpOnly`
+cookie that only your server reads. Only that first request ever carries it.
 
 **Say whose chat account is being linked.** A link token is a bearer credential:
 anyone holding the URL can click Connect. So an attacker asks the agent for their
@@ -82,15 +90,17 @@ server. The only place it can be caught is on the page, by a person reading
 That is what `preview` is for, and why the page offers no Connect button until
 it has answered, or when it could not.
 
-**Take a JSON body, not a form post.** An HTML form can only send urlencoded,
-multipart, or plain text bodies, so a server that requires `application/json`
-cannot be driven by a form on someone else's site. *Requires* means checking
-the `Content-Type` header, not just parsing the body: a `text/plain` form can
-send `{"token":"…","x":"="}`, which parses as JSON fine. Both handlers refuse
-anything else with 415 before they read the session. Combined with a
-`SameSite=Lax` session cookie, that is what stops another origin redeeming a
-link as whoever is signed in — no CSRF token needed. If you change `/connect` to
-accept a form post, add one.
+**Take a JSON body, not a form post.** The token's cookie rides along with
+whatever the browser sends to `/connect`. It is `SameSite=Lax`, so a form on
+another site cannot send it, but a page on one of your other subdomains counts
+as the same site and can. An HTML form can only send urlencoded, multipart, or
+plain text bodies, and a script on another origin cannot send
+`application/json` without a CORS preflight, so a server that requires it
+cannot be driven by either. *Requires* means checking the `Content-Type`
+header: both handlers refuse anything else with 415 before they read the
+session. That is what stops another page redeeming a link as whoever is signed
+in — no CSRF token needed. If you change `/connect` to accept a form post, add
+one.
 
 ## Running the checks
 
